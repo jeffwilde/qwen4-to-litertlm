@@ -1,0 +1,349 @@
+diff --git a/litert_torch/generative/export_hf/model_ext/qwen4/calibrate_qsa_kv_int8.py b/litert_torch/generative/export_hf/model_ext/qwen4/calibrate_qsa_kv_int8.py
+index 081208f..b251030 100644
+--- a/litert_torch/generative/export_hf/model_ext/qwen4/calibrate_qsa_kv_int8.py
++++ b/litert_torch/generative/export_hf/model_ext/qwen4/calibrate_qsa_kv_int8.py
+@@ -32,7 +32,6 @@ import collections
+ from collections.abc import Mapping, Sequence
+ import concurrent.futures as cf
+ import json
+-import math
+ import os
+ import time
+ import types
+@@ -2232,124 +2231,6 @@ def _patch_fast_moe_experts(
+     experts.forward = make_moe_forward(experts)
+ 
+ 
+-def _install_fast_vectorized_indexer(indexer_mod: Any) -> None:
+-  """Vectorizes QSA indexer for batch=1 causal attention."""
+-  orig_forward = indexer_mod.forward
+-
+-  def fast_indexer_forward(
+-      hidden_states: torch.Tensor,
+-      position_embeddings: tuple[torch.Tensor, torch.Tensor],
+-      attention_mask: torch.Tensor,
+-      past_key_values: Any,
+-  ) -> torch.Tensor:
+-    batch_size, seq_length, _ = hidden_states.shape
+-    if batch_size != 1:
+-      return orig_forward(
+-          hidden_states, position_embeddings, attention_mask, past_key_values
+-      )
+-
+-    hidden_shape = (batch_size, seq_length, -1, indexer_mod.index_head_dim)
+-    full_cos, full_sin = position_embeddings
+-    cur_cos = full_cos[:, -seq_length:, :]
+-    cur_sin = full_sin[:, -seq_length:, :]
+-
+-    qk = indexer_mod.index_qk_proj(hidden_states)
+-    query, token_k = torch.split(
+-        qk,
+-        [
+-            indexer_mod.index_n_heads * indexer_mod.index_head_dim,
+-            indexer_mod.index_kv_heads * indexer_mod.index_head_dim,
+-        ],
+-        dim=-1,
+-    )
+-    query = query.reshape(*hidden_shape)
+-    raw_keys = token_k.reshape(*hidden_shape).squeeze(2)
+-    query = indexer_mod.q_layernorm(query)
+-    query = hf_qwen4.apply_rotary_pos_emb(
+-        query, cos=cur_cos, sin=cur_sin, unsqueeze_dim=2
+-    )
+-
+-    if past_key_values is not None:
+-      raw_keys = past_key_values.update_indexer(raw_keys, indexer_mod.layer_idx)
+-
+-    kv_length = attention_mask.shape[-1]
+-    compress_ratio = indexer_mod.compress_ratio
+-    num_total_blocks = kv_length // compress_ratio
+-    if kv_length <= indexer_mod.token_budget + compress_ratio - 1:
+-      if attention_mask.is_floating_point():
+-        return torch.zeros_like(attention_mask)
+-      return torch.ones_like(attention_mask, dtype=torch.bool)
+-
+-    rk = raw_keys[0, : num_total_blocks * compress_ratio].view(
+-        num_total_blocks, compress_ratio, indexer_mod.index_head_dim
+-    )
+-    pooled = rk.float().mean(dim=1).to(raw_keys.dtype)
+-    pooled = indexer_mod.k_layernorm(pooled)
+-    group_starts = torch.arange(
+-        0,
+-        num_total_blocks * compress_ratio,
+-        compress_ratio,
+-        device=hidden_states.device,
+-    )
+-    block_keys = hf_qwen4.apply_rotary_pos_emb(
+-        pooled.unsqueeze(1),
+-        cos=full_cos[0].index_select(0, group_starts),
+-        sin=full_sin[0].index_select(0, group_starts),
+-    ).squeeze(1)
+-
+-    scores_all = torch.matmul(query[0].float(), block_keys.float().t())
+-    scores_all = torch.relu(scores_all).sum(dim=1) / math.sqrt(
+-        indexer_mod.index_head_dim
+-    )
+-
+-    past_len = kv_length - seq_length
+-    q_pos = torch.arange(past_len, kv_length, device=hidden_states.device)
+-    block_end = (
+-        torch.arange(num_total_blocks, device=hidden_states.device) + 1
+-    ) * compress_ratio - 1
+-    block_vis = block_end.unsqueeze(0) <= q_pos.unsqueeze(1)
+-
+-    scores_masked = scores_all.masked_fill(~block_vis, float("-inf"))
+-    k_blocks = min(indexer_mod.block_topk, num_total_blocks)
+-    topk_vals, topk_idx = torch.topk(scores_masked, k_blocks, dim=-1)
+-
+-    selected_block_mask = torch.zeros(
+-        (seq_length, num_total_blocks),
+-        dtype=torch.bool,
+-        device=hidden_states.device,
+-    )
+-    valid_topk = torch.isfinite(topk_vals)
+-    row_ids = (
+-        torch.arange(seq_length, device=hidden_states.device)
+-        .unsqueeze(1)
+-        .expand_as(topk_idx)
+-    )
+-    selected_block_mask[row_ids[valid_topk], topk_idx[valid_topk]] = True
+-
+-    tok_mask = torch.zeros(
+-        (seq_length, kv_length), dtype=torch.bool, device=hidden_states.device
+-    )
+-    tok_mask[:, : num_total_blocks * compress_ratio] = (
+-        selected_block_mask.repeat_interleave(compress_ratio, dim=1)
+-    )
+-    tail_start = ((q_pos + 1) // compress_ratio) * compress_ratio
+-    kv_pos = torch.arange(kv_length, device=hidden_states.device).unsqueeze(0)
+-    tail_mask = (kv_pos >= tail_start.unsqueeze(1)) & (
+-        kv_pos <= q_pos.unsqueeze(1)
+-    )
+-    tok_mask = tok_mask | tail_mask
+-
+-    selected_token_mask = tok_mask.unsqueeze(0).unsqueeze(0)
+-    if attention_mask.is_floating_point():
+-      min_dtype = torch.finfo(attention_mask.dtype).min
+-      return torch.where(
+-          selected_token_mask, attention_mask.new_zeros(()), min_dtype
+-      )
+-    return selected_token_mask
+-
+-  indexer_mod.forward = fast_indexer_forward
+-
+-
+ def _install_kv_collector_hooks(
+     model: Any,
+     collected: dict[int, dict[str, list[torch.Tensor]]],
+@@ -2362,55 +2243,31 @@ def _install_kv_collector_hooks(
+     attn = getattr(layer, "self_attn", None)
+     if not isinstance(attn, hf_qwen4.Qwen4MoeTextAttention):
+       continue
+-    if hasattr(attn, "indexer") and attn.indexer is not None:
+-      _install_fast_vectorized_indexer(attn.indexer)
+-
+     def make_forward(mod: Any):
+-      def hooked_forward(
++      orig_forward = mod.forward
++
++      def collecting_forward(
+           hidden_states: torch.Tensor,
+           position_embeddings: tuple[torch.Tensor, torch.Tensor],
+-          attention_mask: torch.Tensor,
+-          past_key_values: Any = None,
++          *args: Any,
+           **kwargs: Any,
+-      ) -> tuple[torch.Tensor, torch.Tensor | None]:
+-        if hasattr(mod, "indexer") and mod.indexer is not None:
+-          selected_mask = mod.indexer(
+-              hidden_states,
+-              position_embeddings,
+-              attention_mask,
+-              past_key_values,
+-          )
+-          if attention_mask.is_floating_point():
+-            attention_mask = attention_mask + selected_mask
+-          else:
+-            attention_mask = attention_mask & selected_mask
+-
+-        cur_pos_emb = tuple(
+-            x[:, -hidden_states.shape[1] :, :] for x in position_embeddings
+-        )
++      ) -> Any:
++        # Recompute K/V from the layer input instead of re-implementing the
++        # attention forward, so the collector does not depend on the indexer
++        # or mask interface of the installed `transformers` release.
+         input_shape = hidden_states.shape[:-1]
+         hidden_shape = (*input_shape, -1, mod.head_dim)
+-
+-        query_states, gate = torch.chunk(
+-            mod.q_proj(hidden_states).view(*input_shape, -1, mod.head_dim * 2),
+-            2,
+-            dim=-1,
+-        )
+-        gate = gate.reshape(*input_shape, -1)
+-
+-        query_states = mod.q_norm(query_states.view(hidden_shape)).transpose(
+-            1, 2
+-        )
+         key_pre_rope = mod.k_norm(
+             mod.k_proj(hidden_states).view(hidden_shape)
+         ).transpose(1, 2)
+         value_states = (
+             mod.v_proj(hidden_states).view(hidden_shape).transpose(1, 2)
+         )
+-
+-        cos, sin = cur_pos_emb
+-        query_states, key_states = hf_qwen4.apply_rotary_pos_emb(
+-            query_states, key_pre_rope, cos, sin
++        cos, sin = (
++            x[:, -hidden_states.shape[1] :, :] for x in position_embeddings
++        )
++        _, key_states = hf_qwen4.apply_rotary_pos_emb(
++            key_pre_rope, key_pre_rope, cos, sin
+         )
+ 
+         layer_bucket = collected[mod.layer_idx]
+@@ -2418,32 +2275,11 @@ def _install_kv_collector_hooks(
+         layer_bucket["k_post"].append(key_states.detach().float().cpu())
+         layer_bucket["v"].append(value_states.detach().float().cpu())
+ 
+-        if past_key_values is not None:
+-          key_states, value_states = past_key_values.update(
+-              key_states, value_states, mod.layer_idx
+-          )
+-
+-        attention_interface = hf_qwen4.ALL_ATTENTION_FUNCTIONS.get_interface(
+-            mod.config._attn_implementation,  # pylint: disable=protected-access
+-            hf_qwen4.eager_attention_forward,
++        return orig_forward(
++            hidden_states, position_embeddings, *args, **kwargs
+         )
+-        attn_output, attn_weights = attention_interface(
+-            mod,
+-            query_states,
+-            key_states,
+-            value_states,
+-            attention_mask,
+-            dropout=0.0,
+-            scaling=mod.scaling,
+-            **kwargs,
+-        )
+-
+-        attn_output = attn_output.reshape(*input_shape, -1).contiguous()
+-        attn_output = attn_output * torch.sigmoid(gate)
+-        attn_output = mod.o_proj(attn_output)
+-        return attn_output, attn_weights
+ 
+-      return hooked_forward
++      return collecting_forward
+ 
+     attn.forward = make_forward(attn)
+     qsa_layers.append(layer_idx)
+diff --git a/litert_torch/generative/export_hf/model_ext/qwen4/calibrate_qsa_kv_int8_test.py b/litert_torch/generative/export_hf/model_ext/qwen4/calibrate_qsa_kv_int8_test.py
+index 480b85c..d56af60 100644
+--- a/litert_torch/generative/export_hf/model_ext/qwen4/calibrate_qsa_kv_int8_test.py
++++ b/litert_torch/generative/export_hf/model_ext/qwen4/calibrate_qsa_kv_int8_test.py
+@@ -12,14 +12,58 @@
+ # See the License for the specific language governing permissions and
+ # limitations under the License.
+ # ==============================================================================
+-"""Unit tests for calibrate_qsa_kv_int8 tokenizer loading."""
++"""Unit tests for calibrate_qsa_kv_int8 tokenizer loading and K/V collection."""
+ 
++import collections
+ import json
+ import os
+ 
+ from absl import flags
+ from absl.testing import absltest
+ from litert_torch.generative.export_hf.model_ext.qwen4 import calibrate_qsa_kv_int8 as calib
++from litert_torch.generative.export_hf.model_ext.qwen4 import patch as qwen4_patch
++import torch
++from transformers.models.qwen4_moe import configuration_qwen4_moe as hf_qwen4_cfg
++from transformers.models.qwen4_moe import modeling_qwen4_moe as hf_qwen4
++
++_TINY_CONFIG = {
++    "model_type": "qwen4_moe_text",
++    "vocab_size": 128,
++    "hidden_size": 64,
++    "intermediate_size": 128,
++    "moe_intermediate_size": 64,
++    "shared_expert_intermediate_size": 64,
++    "num_hidden_layers": 2,
++    "layer_types": ["linear_attention", "indexed_attention"],
++    "num_attention_heads": 2,
++    "num_key_value_heads": 1,
++    "head_dim": 32,
++    "linear_num_key_heads": 2,
++    "linear_num_value_heads": 2,
++    "linear_key_head_dim": 32,
++    "linear_value_head_dim": 32,
++    "linear_conv_kernel_dim": 4,
++    "output_gate_type": "silu",
++    "number_of_conv_states": 1,
++    "hc_count": 2,
++    "hc_lowrank": 32,
++    "indexer_n_heads": 2,
++    "indexer_kv_heads": 1,
++    "indexer_head_dim": 32,
++    "indexer_budget": 16,
++    "indexer_compress_ratio": 4,
++    "num_experts": 0,
++    "num_experts_per_tok": 0,
++    "rms_norm_eps": 1e-6,
++    "pad_token_id": 0,
++    "eos_token_id": 2,
++    "tie_word_embeddings": False,
++    "rope_parameters": {
++        "rope_type": "default",
++        "rope_theta": 10000.0,
++        "partial_rotary_factor": 0.5,
++    },
++}
+ 
+ 
+ def _write_tokenizer_dir(
+@@ -88,6 +132,42 @@ class LoadTokenizerTest(absltest.TestCase):
+     )
+ 
+ 
++class KvCollectorHooksTest(absltest.TestCase):
++
++  def test_collects_kv_on_released_transformers_without_changing_logits(self):
++    qwen4_patch.ensure_hf_qwen4_exp_compat()
++    config = hf_qwen4_cfg.Qwen4MoeTextConfig(**_TINY_CONFIG)
++    torch.manual_seed(0)
++    model = hf_qwen4.Qwen4MoeForCausalLM(config).eval()
++    # Longer than `indexer_budget` so the sparse indexer actually selects.
++    input_ids = torch.randint(3, 128, (1, 48))
++
++    with torch.no_grad():
++      expected = model(input_ids=input_ids, use_cache=False).logits
++      collected = collections.defaultdict(
++          lambda: {"k_pre": [], "k_post": [], "v": []}
++      )
++      qsa_layers = calib._install_kv_collector_hooks(model, collected)
++      actual = model(input_ids=input_ids, use_cache=False).logits
++
++    self.assertEqual(qsa_layers, [1])
++    self.assertTrue(torch.equal(expected, actual))
++    bucket = collected[1]
++    for key in ("k_pre", "k_post", "v"):
++      self.assertLen(bucket[key], 1)
++      # [batch, kv_heads, seq, head_dim]
++      self.assertEqual(tuple(bucket[key][0].shape), (1, 1, 48, 32))
++    # RoPE rotates keys, so it changes them but keeps their norm.
++    self.assertFalse(torch.equal(bucket["k_pre"][0], bucket["k_post"][0]))
++    self.assertTrue(
++        torch.allclose(
++            bucket["k_pre"][0].norm(dim=-1),
++            bucket["k_post"][0].norm(dim=-1),
++            atol=1e-4,
++        )
++    )
++
++
+ if __name__ == "__main__":
+   # The calibrator defines required CLI flags at import time.
+   flags.FLAGS.set_default("model_dir", "unused")
